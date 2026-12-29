@@ -799,6 +799,10 @@ mod tests {
         assert!(is_template_domain("m.vk.com"));
         assert!(is_template_domain("api.vk.me"));
         assert!(is_template_domain("wildberries.ru"));
+        assert!(is_template_domain("beget.com"));
+        assert!(is_template_domain("cp.beget.com"));
+        assert!(is_template_domain("api.beget.com"));
+        assert!(is_template_domain("beget.tech"));
         assert!(!is_template_domain("google.com"));
         assert!(!is_template_domain("netflix.com"));
     }
