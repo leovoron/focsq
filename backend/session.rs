@@ -9,9 +9,10 @@ use crate::{
     obfs::{ObfsCipher, ObfsConfig, ObfsMode, ObfsState, SessionCipher, is_rtp_packet},
     packet::{PacketBuf, PacketPool},
     protocol::{
-        ConfigResponse, config_request, disconnect_request, is_config_response,
+        ConfigResponse, config_request, config_request_v26, disconnect_request, is_config_response,
         is_control_response, is_panel_restart_notice, is_worker_limit_error, parse_config_response,
-        parse_stream_alive, parse_stream_repair, parse_tunworkers_response, workers_request,
+        parse_stream_alive, parse_stream_repair, parse_tunworkers_response,
+        tunconf_supports_stream_repair, workers_request,
     },
     repair::RepairState,
     selective_fec,
@@ -30,7 +31,7 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -44,6 +45,9 @@ use tokio_util::sync::CancellationToken;
 const CONFIG_RESPONSE_TIMEOUT_MS: [u64; 4] = [400, 800, 1600, 3000];
 const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(8000);
 const DTLS_RETRANSMIT_TIMEOUT: Duration = Duration::from_millis(500);
+const ICE_CONSENT_INTERVAL: Duration = Duration::from_millis(2500);
+const ICE_OPEN_ATTEMPTS: usize = 3;
+const ICE_OPEN_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(350);
 const DEALLOCATE_TIMEOUT: Duration = Duration::from_millis(700);
 const CONNECT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 const SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -180,6 +184,21 @@ fn build_registration_payload(config: &SessionConfig) -> Bytes {
     ))
 }
 
+fn build_registration_payload_for_server(config: &SessionConfig, supports_ice: bool) -> Bytes {
+    if supports_ice {
+        Bytes::from(config_request_v26(
+            &config.local_port,
+            &config.password,
+            config.generation,
+            &config.salt,
+            config.id,
+            Some(config.desired_count),
+        ))
+    } else {
+        build_registration_payload(config)
+    }
+}
+
 pub struct ConfigDeliveryState {
     pub sent: Arc<AtomicBool>,
     pub in_flight: Arc<AtomicBool>,
@@ -200,6 +219,70 @@ struct TransportShared {
     recv_cipher: ArcSwap<SessionCipher>,
     config: ObfsConfig,
     pool: Arc<PacketPool>,
+    ice: OnceLock<StreamIceState>,
+}
+
+struct StreamIceState {
+    key: crate::ice::IceKey,
+    pair: crate::ice::Pair,
+    tie_breaker: [u8; 8],
+    peer: SocketAddr,
+}
+
+impl StreamIceState {
+    fn new(wrap_key: &[u8; 32], peer: SocketAddr) -> Self {
+        let key = crate::ice::IceKey::of(wrap_key);
+        let mut ufrag = [0u8; crate::ice::UFRAG_LEN];
+        crate::ice::draw(&rand::random::<[u8; crate::ice::UFRAG_LEN]>(), &mut ufrag);
+        let pair = key.pair(ufrag, crate::ice::Look::Vk);
+        let tie_breaker = rand::random::<[u8; 8]>();
+        Self {
+            key,
+            pair,
+            tie_breaker,
+            peer,
+        }
+    }
+
+    fn now_slot() -> u32 {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        u32::try_from(seconds / 60).unwrap_or(u32::MAX)
+    }
+
+    fn client_check(&self, nominate: bool) -> ([u8; 12], Vec<u8>) {
+        let id = crate::ice::client_transaction(
+            &self.key,
+            &rand::random::<[u8; 8]>(),
+            Self::now_slot(),
+        );
+        let check = crate::ice::client_check(
+            &self.pair,
+            &id,
+            &self.tie_breaker,
+            1,
+            nominate,
+            crate::ice::Look::Vk,
+        );
+        (id, check)
+    }
+
+    fn handle_server_check(&self, packet: &[u8]) -> Option<Vec<u8>> {
+        let message = crate::ice::Message::parse(packet)?;
+        if message.kind == crate::ice::BINDING_REQUEST
+            && message.ufrags() == Some((&self.pair.c[..], self.pair.s()))
+            && message.verify(&self.pair.pc)
+        {
+            Some(crate::ice::answer(
+                &message.transaction,
+                self.peer,
+                &self.pair.pc,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 struct TransportWriter {
@@ -527,13 +610,75 @@ fn authenticate_inbound(
             .is_ok_and(|sequence| replay.rtp.accept_rtp(sequence))
 }
 
-fn wrap_key_material(config: &SessionConfig) -> crate::dtls::DtlsSrtpKeys {
-    let key_to_use = if config.client_wrap_key != [0; 32] {
+fn session_wrap_key(config: &SessionConfig) -> &[u8; 32] {
+    if config.client_wrap_key != [0; 32] {
         &config.client_wrap_key
     } else {
         &config.wrap_key
+    }
+}
+
+fn wrap_key_material(config: &SessionConfig) -> crate::dtls::DtlsSrtpKeys {
+    crate::dtls::derive_dtls_srtp_deterministic(session_wrap_key(config))
+}
+
+async fn send_stun_checked(shared: &TransportShared, message: &[u8]) -> Result<()> {
+    let mut packet = shared.pool.try_acquire().context("packet budget exhausted")?;
+    if message.len() > packet.read_area().len() {
+        bail!("STUN payload too large: {}", message.len());
+    }
+    packet.read_area()[..message.len()].copy_from_slice(message);
+    packet.set_read_len(message.len())?;
+    shared.allocation.send(packet).await
+}
+
+async fn send_stun_best_effort(shared: &TransportShared, message: &[u8]) {
+    let Some(mut packet) = shared.pool.try_acquire() else {
+        return;
     };
-    crate::dtls::derive_dtls_srtp_deterministic(key_to_use)
+    if message.len() > packet.read_area().len() {
+        return;
+    }
+    packet.read_area()[..message.len()].copy_from_slice(message);
+    if packet.set_read_len(message.len()).is_ok() {
+        let _ = shared.allocation.send(packet).await;
+    }
+}
+
+// CSQTT 2.6 opens an endpoint after a password-authenticated ICE check. Older
+// servers ignore it, so continue with the existing handshake after a timeout.
+async fn open_ice(
+    shared: &TransportShared,
+    reader: &mut TransportReader,
+    config: &SessionConfig,
+) -> Result<Option<StreamIceState>> {
+    let state = StreamIceState::new(session_wrap_key(config), config.peer);
+    let mut sent_ids: Vec<[u8; 12]> = Vec::with_capacity(ICE_OPEN_ATTEMPTS);
+    for _ in 0..ICE_OPEN_ATTEMPTS {
+        let (id, check) = state.client_check(false);
+        sent_ids.push(id);
+        send_stun_checked(shared, &check).await?;
+        let deadline = tokio::time::Instant::now() + ICE_OPEN_ATTEMPT_TIMEOUT;
+        while let Ok(result) = tokio::time::timeout_at(deadline, reader.recv_raw()).await {
+            let packet = result?;
+            if let Some(message) = crate::ice::Message::parse(packet.as_slice())
+                && message.kind == crate::ice::BINDING_SUCCESS
+                && sent_ids.contains(&message.transaction)
+                && message.verify(&state.pair.ps)
+            {
+                let (_, nom) = state.client_check(true);
+                send_stun_best_effort(shared, &nom).await;
+                if config.id == 1 {
+                    crate::log_error!(
+                        "[СЕССИЯ #{}] ICE: канал открыт ✓ (CSQTT 2.6)",
+                        config.id
+                    );
+                }
+                return Ok(Some(state));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn cipher_pair(
@@ -560,7 +705,7 @@ async fn install_session_ciphers(
     reader: &mut TransportReader,
     config: &SessionConfig,
     events: &Events,
-) -> Result<()> {
+) -> Result<bool> {
     if !config.srtp_mode.uses_dtls() {
         install_cipher_pair(shared, cipher_pair(wrap_key_material(config))?);
         crate::log_error!(
@@ -568,16 +713,33 @@ async fn install_session_ciphers(
             config.id,
             config.srtp_mode.as_str()
         );
-        return Ok(());
+        return Ok(false);
+    }
+    let ice_state = open_ice(shared, reader, config).await?;
+    let supports_ice = ice_state.is_some();
+    if let Some(state) = ice_state {
+        let _ = shared.ice.set(state);
     }
     match run_dtls_handshake(writer, reader, config).await {
         Ok(keys) => {
+            let keys = if supports_ice {
+                crate::dtls::bind_password(&keys, session_wrap_key(config))
+            } else {
+                keys
+            };
             install_cipher_pair(shared, cipher_pair(keys)?);
             if config.id == 1 {
-                crate::log_error!("[СЕССИЯ #{}] SRTP: DTLS-SRTP включён", config.id);
+                if supports_ice {
+                    crate::log_error!(
+                        "[СЕССИЯ #{}] SRTP: DTLS-SRTP включён (ключи привязаны к паролю)",
+                        config.id
+                    );
+                } else {
+                    crate::log_error!("[СЕССИЯ #{}] SRTP: DTLS-SRTP включён", config.id);
+                }
             }
             events.dtls(config.id, "DTLS-рукопожатие успешно (ECDSA P-256)");
-            Ok(())
+            Ok(supports_ice)
         }
         Err(error) => {
             events.dtls(config.id, &format!("рукопожатие не состоялось ({error:#})"));
@@ -589,7 +751,7 @@ async fn install_session_ciphers(
                 );
                 events.dtls(config.id, "AUTO fallback -> WRAP-SRTP");
                 install_cipher_pair(shared, cipher_pair(wrap_key_material(config))?);
-                Ok(())
+                Ok(false)
             } else {
                 Err(error)
             }
@@ -847,13 +1009,27 @@ impl TransportReader {
         }
     }
 
+    async fn recv_raw(&mut self) -> Result<PacketBuf> {
+        self.receiver
+            .recv()
+            .await
+            .context("TURN allocation receive")
+    }
+
     async fn recv(&mut self) -> Result<PacketBuf> {
         loop {
-            let mut packet = self
-                .receiver
-                .recv()
-                .await
-                .context("TURN allocation receive")?;
+            let mut packet = self.recv_raw().await?;
+            if crate::ice::is_stun(packet.as_slice()) {
+                if let Some(answer) = self
+                    .shared
+                    .ice
+                    .get()
+                    .and_then(|ice| ice.handle_server_check(packet.as_slice()))
+                {
+                    send_stun_best_effort(&self.shared, &answer).await;
+                }
+                continue;
+            }
             client_perf::observe(PerfStage::TurnRx);
             let cipher = self.shared.recv_cipher.load();
             let accepted = client_perf::measure_sampled(PerfStage::CryptoObfs, 64, || {
@@ -983,10 +1159,11 @@ async fn run_allocated_session(
         recv_cipher: ArcSwap::new(Arc::new(SessionCipher::Plain)),
         config: ObfsConfig::new(config.mode),
         pool: runtime.pool.clone(),
+        ice: OnceLock::new(),
     });
     let mut writer_transport = TransportWriter::new(shared.clone());
     let mut reader_transport = TransportReader::new(shared.clone(), turn_receiver);
-    install_session_ciphers(
+    let supports_ice = install_session_ciphers(
         &shared,
         &mut writer_transport,
         &mut reader_transport,
@@ -1012,6 +1189,7 @@ async fn run_allocated_session(
         &mut routing_reassembler,
         config_tx,
         scale,
+        supports_ice,
     )
     .await
     {
@@ -1165,8 +1343,9 @@ async fn request_configuration(
     routing_reassembler: &mut RoutingReassembler,
     config_tx: Option<mpsc::Sender<String>>,
     scale: WorkerScale<'_>,
+    supports_ice: bool,
 ) -> Result<bool> {
-    let request = build_registration_payload(config);
+    let request = build_registration_payload_for_server(config, supports_ice);
     'attempts: for (attempt, timeout_ms) in CONFIG_RESPONSE_TIMEOUT_MS.into_iter().enumerate() {
         if !config.srtp_mode.uses_dtls()
             && config.client_wrap_key != [0; 32]
@@ -1251,7 +1430,7 @@ async fn request_configuration(
             ConfigResponse::NoConfig => return Ok(false),
             ConfigResponse::Config(value) => {
                 let _ = writer.send_bytes(b"READY").await;
-                if value.ends_with(":stream-v1") || value.ends_with(":stream-v2") {
+                if tunconf_supports_stream_repair(&value) {
                     config.server_stream_repair.store(true, Ordering::Release);
                 }
                 if let Some(agreed) = parse_workers_from_tunconf(&value) {
@@ -1290,7 +1469,21 @@ async fn writer_loop(
         activity,
     } = runtime;
     let keepalive_interval = Duration::from_secs(10);
+    let mut next_ice_consent = transport
+        .shared
+        .ice
+        .get()
+        .map(|_| tokio::time::Instant::now() + ICE_CONSENT_INTERVAL);
     loop {
+        if let Some(due) = next_ice_consent
+            && tokio::time::Instant::now() >= due
+        {
+            if let Some(ice) = transport.shared.ice.get() {
+                let (_, check) = ice.client_check(false);
+                send_stun_best_effort(&transport.shared, &check).await;
+            }
+            next_ice_consent = Some(tokio::time::Instant::now() + ICE_CONSENT_INTERVAL);
+        }
         if let Ok(command) = commands.try_recv() {
             handle_writer_command(&mut transport, command).await?;
             continue;
@@ -1307,6 +1500,20 @@ async fn writer_loop(
                     if let Some(command) = command {
                         handle_writer_command(&mut transport, command).await?;
                     }
+                    continue;
+                }
+                _ = async {
+                    if let Some(due) = next_ice_consent {
+                        tokio::time::sleep_until(due).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(ice) = transport.shared.ice.get() {
+                        let (_, check) = ice.client_check(false);
+                        send_stun_best_effort(&transport.shared, &check).await;
+                    }
+                    next_ice_consent = Some(tokio::time::Instant::now() + ICE_CONSENT_INTERVAL);
                     continue;
                 }
                 _ = tokio::time::sleep(keepalive_interval) => None,
@@ -2591,5 +2798,61 @@ mod tests {
             is_ip_packet(&[0x45; 60]),
             "голый IPv4 должен проверяться как есть"
         );
+    }
+
+    #[test]
+    fn build_registration_payload_v26_uses_caps_i1_and_handles_numeric_password() {
+        let config = SessionConfig {
+            id: 2,
+            peer: "127.0.0.1:46000".parse().unwrap(),
+            turn_host: None,
+            turn_port: None,
+            turn_transport: TurnTransportMode::Udp,
+            local_port: Arc::from("9000"),
+            device_id: Arc::from("device"),
+            password: Arc::from("123456"),
+            generation: 7,
+            turn_endpoint_cursor: 0,
+            salt: Arc::from("generation-id"),
+            mode: ObfsMode::Audio,
+            wrap_key: [0; 32],
+            srtp_mode: SrtpMode::Auto,
+            client_wrap_key: [0; 32],
+            get_config: true,
+            desired_count: 9,
+            server_stream_repair: Arc::new(AtomicBool::new(false)),
+            repair: RepairState::new(9),
+        };
+        assert_eq!(
+            build_registration_payload_for_server(&config, true).as_ref(),
+            b"GETCONF:9000|123456|7|generation-id|2|9|caps=i1"
+        );
+        assert_eq!(
+            build_registration_payload_for_server(&config, false).as_ref(),
+            b"GETCONF:9000|device|123456|7|generation-id|2|9|CSQTT-WIRE-3"
+        );
+    }
+
+    #[test]
+    fn stream_ice_state_answers_valid_server_check_and_ignores_wrong_key() {
+        let peer: SocketAddr = "198.51.100.20:46000".parse().unwrap();
+        let state = StreamIceState::new(&[0x42; 32], peer);
+        let server_check = crate::ice::server_check(
+            &state.pair,
+            &crate::ice::drawn_transaction(&[1; 12]),
+            &[9; 8],
+            1,
+            crate::ice::Look::Vk,
+        );
+        let answer = state
+            .handle_server_check(&server_check)
+            .expect("valid server check should be answered");
+        let parsed = crate::ice::Message::parse(&answer).expect("valid STUN answer");
+        assert_eq!(parsed.kind, crate::ice::BINDING_SUCCESS);
+        assert!(parsed.verify(&state.pair.pc));
+        assert_eq!(parsed.xor_mapped_address(), Some(peer));
+
+        let wrong_state = StreamIceState::new(&[0x99; 32], peer);
+        assert!(wrong_state.handle_server_check(&server_check).is_none());
     }
 }

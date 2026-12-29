@@ -433,6 +433,26 @@ pub fn derive_dtls_srtp_keys(
     }
 }
 
+/// Bind the DTLS-SRTP cipher keys to the connection password, as in CSQTT 2.6
+/// (`HMAC-SHA256(wrap_key, "csqtt-bind-v1" || direction || client_cipher_key || server_cipher_key)`).
+pub fn bind_password(keys: &DtlsSrtpKeys, wrap_key: &[u8; 32]) -> DtlsSrtpKeys {
+    let derive = |direction: u8| {
+        let mut mac = hmac_sha256(wrap_key);
+        mac.update(b"csqtt-bind-v1");
+        mac.update(&[direction]);
+        mac.update(&keys.client_cipher_key);
+        mac.update(&keys.server_cipher_key);
+        let mut result = [0u8; 32];
+        result.copy_from_slice(&mac.finalize().into_bytes());
+        result
+    };
+    DtlsSrtpKeys {
+        client_cipher_key: derive(b'c'),
+        server_cipher_key: derive(b's'),
+        ..*keys
+    }
+}
+
 pub fn derive_dtls_srtp_deterministic(wrap_key: &[u8; 32]) -> DtlsSrtpKeys {
     let mut premaster_secret = [0u8; 32];
     tls12_prf(
@@ -2788,5 +2808,26 @@ mod tests {
         assert!(parse_client_use_srtp(&[0x00, 0x02, 0x00]).is_err());
         assert!(parse_client_use_srtp(&[0x00, 0x02, 0x00, 0x01, 0x00, 0xff]).is_err());
         assert!(parse_client_use_srtp(&[0x00, 0x02]).is_err());
+    }
+
+    #[test]
+    fn password_binding_matches_csqtt_26_vector() {
+        let keys = DtlsSrtpKeys {
+            client_write_key: [0; 16],
+            server_write_key: [0; 16],
+            client_write_salt: [0; 14],
+            server_write_salt: [0; 14],
+            client_cipher_key: [0x11; 32],
+            server_cipher_key: [0x22; 32],
+        };
+        let bound = bind_password(&keys, &[0x5a; 32]);
+        assert_eq!(
+            hex::encode(bound.client_cipher_key),
+            "8a994fdced7cfc345aaa004dbf2c81788ce9c914c0f5780f614c82f1ae096dd0"
+        );
+        assert_eq!(
+            hex::encode(bound.server_cipher_key),
+            "1c85054dff5235053ff93faaa0a581e2972af7edca0eb717cdb40dd66cbdae79"
+        );
     }
 }

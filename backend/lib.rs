@@ -15,6 +15,8 @@ mod dispatcher;
 mod dns;
 mod dtls;
 mod events;
+#[path = "shared/ice.rs"]
+mod ice;
 mod logging;
 mod namegen;
 mod obfs;

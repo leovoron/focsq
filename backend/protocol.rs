@@ -55,6 +55,29 @@ pub fn config_request(
     )
 }
 
+/// Native CSQTT 2.6 GETCONF format: omits legacy `device_id` field (avoiding
+/// numeric-password ambiguity in 2.6's `parse_getconf_identity`) and announces
+/// `caps=i1` so the server's scanner-protection panel recognizes ICE support.
+pub fn config_request_v26(
+    local_port: &str,
+    password: &str,
+    generation_id: u64,
+    salt: &str,
+    worker_id: usize,
+    desired_count: Option<usize>,
+) -> String {
+    let desired_count = desired_count.map_or_else(String::new, |value| value.to_string());
+    format!(
+        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps=i1"
+    )
+}
+
+pub fn tunconf_supports_stream_repair(tunconf: &str) -> bool {
+    tunconf
+        .split(':')
+        .any(|part| matches!(part, "stream-v1" | "stream-v2"))
+}
+
 pub fn parse_config_response(response: &[u8]) -> Result<ConfigResponse> {
     let response = std::str::from_utf8(response)?;
     if response == "NOCONF" {
@@ -313,5 +336,31 @@ mod tests {
         assert!(is_worker_limit_error(&error));
         assert!(!error.to_string().contains("FATAL_"));
         assert!(error.to_string().contains("лимит потоков"));
+    }
+
+    #[test]
+    fn config_request_v26_omits_device_id_and_announces_ice_cap() {
+        assert_eq!(
+            config_request_v26("9000", "123456", 7, "salt", 4, Some(18)),
+            "GETCONF:9000|123456|7|salt|4|18|caps=i1"
+        );
+        assert_eq!(
+            config_request_v26("9000", "secret", 7, "salt", 1, None),
+            "GETCONF:9000|secret|7|salt|1||caps=i1"
+        );
+    }
+
+    #[test]
+    fn tunconf_stream_repair_matches_embedded_or_trailing_tokens() {
+        assert!(tunconf_supports_stream_repair(
+            "TUNCONF:10.0.0.2:1.1.1.1:46000:stream-v1:workers=18:keep-v1:call-v1:rtp-v1:ice-v1"
+        ));
+        assert!(tunconf_supports_stream_repair(
+            "TUNCONF:10.0.0.2:1.1.1.1:46000:stream-v2"
+        ));
+        assert!(!tunconf_supports_stream_repair("TUNCONF:10.0.0.2:1.1.1.1"));
+        assert!(!tunconf_supports_stream_repair(
+            "TUNCONF:10.0.0.2:1.1.1.1:not-stream-v1"
+        ));
     }
 }
